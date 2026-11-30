@@ -4,6 +4,8 @@ This is a WebGPU implementation of the Autoregressive diffusion model (ADM) to c
 
 **No audio file is uploaded!** There is no backend server. Everything runs within your browser.
 
+🚀 Go to <https://musicperceptmodeling.github.io/adm-web> to try it out for yourself!
+
 ## Differences from the [PyTorch implementation](https://github.com/CPJKU/pa-audioic)
 - Loudness equalisation to -23 LUFS before encoding
 - Music2Latent encoder context is 30 s instead of 60 s
@@ -27,7 +29,6 @@ H_t = Exp[ -log N(z₀; 0, I) + ∫₀^{1−t} tr(∂v/∂x) dτ ]
 ```
 H_t ≈ (D/2)(1 + log 2π) + Exp[ ∫ tr(∂v/∂x) dτ ]
 ```
-
 
 ## Related publications
 - [Bjare et al., 2026, ISMIR](https://doi.org/10.48550/arXiv.2611.01843)
