@@ -21,6 +21,8 @@
 // 2026-11-23: encoder in 30-s windows inside pa-audioic's 60-s chunks (SG) (agent)
 // 2026-11-23: entropy with the expectation of -log N(z0); 32 samples (SG) (agent)
 // 2026-11-30: integrated loudness (BS.1770-4) for normalisation to -23 LUFS (SG) (agent)
+// 2026-12-02: encoder windows of 30, 15 or 7.5 s and estimates of peak memory, for GPUs with
+//             little memory (4-GB GPUs failed on 30-s windows); graphs on the GPU or the CPU (SG) (agent)
 
 export const SAMPLE_RATE = 44100, HOP = 512, WIN = 2048, DOWN = 8, BINS = 1024;
 export const ALPHA = 0.65, BETA = 0.34;
@@ -162,18 +164,31 @@ export function representation(x) {
 // 15-s chunks and 3-s margins, 0.09 with these windows).
 // runEncoder(Float32Array 2 x 1024 x Fc, Fc) -> Float32Array 64 x Fc/8
 export const PA_CHUNK = Math.floor(Math.floor(SAMPLE_RATE * 60 / HOP) / DOWN) * DOWN;   // 5160
-export const ENC_CHUNK = 1552, ENC_MARGIN = 512, ENC_WINDOW = ENC_CHUNK + 2 * ENC_MARGIN;
-export async function encode(runEncoder, x) {
+// Window layouts (STFT frames: kept, margin on each side), by window length in s.
+// A 30-s window needs about 3.4 GB at its peak (single tensors of 644 MB: 64
+// channels x 1024 bins x 2576 frames), more than a 4-GB GPU has free; smaller
+// windows need proportionally less memory and change the latents a little more.
+export const ENC_LAYOUTS = { 30: { chunk: 1552, margin: 512 }, 15: { chunk: 776, margin: 256 }, 7.5: { chunk: 392, margin: 128 } };
+export const ENC_CHUNK = ENC_LAYOUTS[30].chunk, ENC_MARGIN = ENC_LAYOUTS[30].margin, ENC_WINDOW = ENC_CHUNK + 2 * ENC_MARGIN;
+export const encWindowFrames = (sec) => ENC_LAYOUTS[sec].chunk + 2 * ENC_LAYOUTS[sec].margin;
+// Peak memory in bytes (onnxruntime-web, WebAssembly, measured 2026-12-02; the
+// GPU's is assumed similar): encoder 1.08, 1.96, 3.59 GB at 648, 1288, 2576
+// frames (process size); context 0.43, 0.62, 2.92 GB at 1000, 2000, 4600
+// frames, dominated by attention (8 heads x T x T x 4 bytes, about four alive).
+export const encoderPeakBytes = (sec) => 0.25e9 + 1.32e6 * encWindowFrames(sec);
+export const contextPeakBytes = (T) => 0.3e9 + 128 * T * T;
+export async function encode(runEncoder, x, windowSec = 30) {
+  const { chunk: C, margin: M } = ENC_LAYOUTS[windowSec], W = C + 2 * M;
   const { data, F } = representation(x);
   const T = F / DOWN, lat = new Float32Array(T * DIM);
   const Fp = F > PA_CHUNK ? F + PA_CHUNK - (F % PA_CHUNK) : F;   // padded as pa-audioic: frame j is j % F
   for (let c0 = 0; c0 < F; c0 += PA_CHUNK) {
     const Lc = Math.min(PA_CHUNK, Fp - c0);
-    for (let s = 0; s < Lc && c0 + s < F; s += ENC_CHUNK) {
-      let lo = s - ENC_MARGIN, hi = s + ENC_CHUNK + ENC_MARGIN;
-      if (Lc >= ENC_WINDOW) {
-        if (lo < 0) [lo, hi] = [0, ENC_WINDOW];
-        if (hi > Lc) [lo, hi] = [Lc - ENC_WINDOW, Lc];
+    for (let s = 0; s < Lc && c0 + s < F; s += C) {
+      let lo = s - M, hi = s + C + M;
+      if (Lc >= W) {
+        if (lo < 0) [lo, hi] = [0, W];
+        if (hi > Lc) [lo, hi] = [Lc - W, Lc];
       }
       lo = Math.max(0, lo); hi = Math.min(Lc, hi);
       const Fc = hi - lo, chunk = new Float32Array(2 * BINS * Fc);
@@ -181,7 +196,7 @@ export async function encode(runEncoder, x) {
         for (let j = 0; j < Fc; j++) chunk[row * Fc + j] = data[row * F + ((c0 + lo + j) % F)];
       }
       const out = await runEncoder(chunk, Fc), L = Fc / DOWN;
-      const first = (s - lo) / DOWN, keep = Math.min(ENC_CHUNK, Lc - s, F - c0 - s) / DOWN;
+      const first = (s - lo) / DOWN, keep = Math.min(C, Lc - s, F - c0 - s) / DOWN;
       for (let l = 0; l < keep; l++) {
         for (let d = 0; d < DIM; d++) lat[((c0 + s) / DOWN + l) * DIM + d] = out[d * L + first + l];
       }
@@ -321,9 +336,10 @@ export function countFrames(audio) {
 
 // ---- Full pipeline for one mono 44.1-kHz signal ---------------------------
 // options: { seed, entropy (bool), samples (Monte Carlo samples for entropy),
-//            plainEntropy (bool; pa-audioic's estimator without variance reduction) }
+//            plainEntropy (bool; pa-audioic's estimator without variance reduction),
+//            encoderWindow (s: 30, 15 or 7.5), maxRows (rows per MLP call for entropy) }
 export async function analyse(runners, audio, levels, options, onProgress = () => {}) {
-  const { seed = 0, entropy = true, samples = 32, plainEntropy = false } = options;
+  const { seed = 0, entropy = true, samples = 32, plainEntropy = false, encoderWindow = 30, maxRows = 16384 } = options;
   const [a, b] = trimBounds(audio);
   if (b <= a) throw new Error("the file is silent");
   if (Math.floor(Math.floor((b - a - 3 * HOP) / HOP) / DOWN) > MAX_FRAMES) {   // checked before the costly steps
@@ -334,7 +350,7 @@ export async function analyse(runners, audio, levels, options, onProgress = () =
   const now = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
   const sec = (t) => +((now() - t) / 1000).toFixed(2), timing = {};
   let t0 = now();
-  const { lat, T } = await encode(runners.encoder, audio.subarray(a, b));
+  const { lat, T } = await encode(runners.encoder, audio.subarray(a, b), encoderWindow);
   timing.encode_sec = sec(t0);
   if (T > MAX_FRAMES) throw new Error(tooLong(T));
   if (T < 2) throw new Error("too short");
@@ -350,25 +366,34 @@ export async function analyse(runners, audio, levels, options, onProgress = () =
     t0 = now();
     const z0 = gaussian(seed + 1, samples * N * DIM), e1 = rademacher(seed + 2, samples * N * DIM);
     ents = await computeEntropy(runners.context, runners.mlp, lat, T, levels, samples, z0, e1,
-      (p) => onProgress("Entropy", p), undefined, plainEntropy);
+      (p) => onProgress("Entropy", p), maxRows, plainEntropy);
     timing.entropy_sec = sec(t0);
   }
   return { csv: toCSV(levels, ics, ents, head, tail), frames: T, head, tail, ics, ents, timing };
 }
 
 // ---- onnxruntime glue (browser or Node.js) ---------------------------------
-export async function makeRunners(ort, loadModel, providers) {
-  const opts = { executionProviders: providers, graphOptimizationLevel: "all" };
-  const sessions = [];   // one at a time: the WebGPU backend cannot create sessions concurrently
-  for (const n of ["encoder", "context", "mlpstep"]) sessions.push(await ort.InferenceSession.create(await loadModel(n + ".onnx"), opts));
-  const [enc, ctx, mlp] = sessions;
+// providers: for the GPU sessions (e.g., ["webgpu", "wasm"]). place(graph, size)
+// says where a call runs ("gpu" or "cpu"; size: frames of the encoder window or
+// the context); CPU sessions (WebAssembly) are created when first needed.
+export async function makeRunners(ort, loadModel, providers, place = () => "gpu") {
+  const opts = (p) => ({ executionProviders: p, graphOptimizationLevel: "all" });
+  const gpu = {}, cpu = {};
+  for (const n of ["encoder", "context", "mlpstep"]) {   // one at a time: the WebGPU backend cannot create sessions concurrently
+    gpu[n] = await ort.InferenceSession.create(await loadModel(n + ".onnx"), opts(providers));
+  }
+  const session = async (n, size) => {
+    if (providers[0] === "wasm" || place(n, size) === "gpu") return gpu[n];
+    if (!cpu[n]) cpu[n] = ort.InferenceSession.create(await loadModel(n + ".onnx"), opts(["wasm"]));
+    return cpu[n];
+  };
   const T = (data, dims) => new ort.Tensor("float32", data, dims);
   return {
-    encoder: async (data, F) => (await enc.run({ rep: T(data, [1, 2, BINS, F]) })).lat.data,
-    context: async (z, n) => (await ctx.run({ z: T(z, [1, n, DIM]) })).ctx.data,
+    encoder: async (data, F) => (await (await session("encoder", F)).run({ rep: T(data, [1, 2, BINS, F]) })).lat.data,
+    context: async (z, n) => (await (await session("context", n)).run({ z: T(z, [1, n, DIM]) })).ctx.data,
     mlp: async (x, c, N, t, e) => {
-      const out = await mlp.run({ x: T(x, [N, DIM]), c: T(c, [N, CTX_DIM]), t: T(Float32Array.of(t), [1]),
-                                  e: T(e, [e.length / (N * DIM), N, DIM]) });   // RUNS for IC, 1 for entropy
+      const out = await gpu.mlpstep.run({ x: T(x, [N, DIM]), c: T(c, [N, CTX_DIM]), t: T(Float32Array.of(t), [1]),
+                                          e: T(e, [e.length / (N * DIM), N, DIM]) });   // RUNS for IC, 1 for entropy
       return { v: out.v.data, tr: out.tr.data };
     },
   };

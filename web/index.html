@@ -18,6 +18,7 @@
   2026-11-20: folders and batch output (SG) (agent)
   2026-11-21: footer (attribution, licence, privacy) for publication (SG) (agent)
   2026-11-21: plot (plot.js) (SG) (agent)
+  2026-12-02: encoder window setting; text on GPU memory (SG) (agent)
 -->
 <style>
   :root { --bg: #fff; --fg: #1d1d1f; --muted: #6e6e73; --panel: #f5f5f7; --line: #d2d2d7;
@@ -43,6 +44,7 @@
   #drop.disabled { opacity: .5; }
   .settings { display: flex; flex-wrap: wrap; gap: 8px 20px; margin: 14px 0; }
   label { display: inline-flex; gap: 6px; align-items: center; }
+  select { font: inherit; background: var(--bg); color: var(--fg); border: 1px solid var(--line); border-radius: 6px; }
   input[type=text], input[type=number] { width: 7em; font: inherit; padding: 2px 6px; background: var(--bg); color: var(--fg);
          border: 1px solid var(--line); border-radius: 6px; }
   .scroll { overflow-x: auto; }
@@ -97,6 +99,8 @@
     <label><input id="entropy" type="checkbox" checked> Entropy</label>
     <label>Samples <input id="samples" type="number" value="32" min="1" title="Monte Carlo samples per frame for entropy (32 as in the paper; more are slower but less noisy)"></label>
     <label>Seed <input id="seed" type="number" value="0" min="0" title="For the random numbers of the estimators"></label>
+    <label title="The encoder turns the audio into latent frames in windows; a 15-s window needs about 1.9 GB of GPU memory, 30 s about 3.4 GB (GPUs with more than 4 GB), 7.5 s about 1.1 GB. The values change very slightly with the window">Encoder window <select id="encwin">
+      <option value="15" selected>15 s</option><option value="30">30 s</option><option value="7.5">7.5 s</option></select></label>
   </div>
   <div id="drop" class="disabled">Drop audio files or folders here (WAV, MP3, FLAC, M4A, …)
     <div class="buttons"><button id="pickFiles" disabled>Choose files…</button>
@@ -125,8 +129,9 @@
       <a href="https://creativecommons.org/licenses/by-nc/4.0/">CC BY-NC 4.0</a>; for this page they were converted to ONNX
       without changing them. Non-commercial use only.</p>
     <p><strong>Differences from pa-audioic.</strong> The encoder, which turns the audio into 93-ms latent frames, runs on
-      30-s windows inside pa-audioic's 60-s chunks (a whole 60-s chunk does not fit in browser memory), which changes the
-      latents slightly; the model's
+      15-s windows inside pa-audioic's 60-s chunks, so that the page needs at most about 2 GB of GPU memory (a whole 60-s
+      chunk needs much more), which changes the latents slightly (IC: r = .9996 with pa-audioic's
+      latents on a test excerpt; 30-s windows .9998, 7.5-s .9993; far closer than two runs with different random seeds); the model's
       predictive context still spans the whole excerpt (up to about 7 min). Like pa-audioic, IC and entropy are Monte Carlo
       estimates: this page's values differ from a pa-audioic run about as much as two pa-audioic runs with different
       random seeds. Unlike pa-audioic, each file is first scaled to an integrated loudness of −23 LUFS (ITU-R BS.1770-4;

@@ -16,6 +16,10 @@
 // 2026-11-22: early length check (SG) (agent)
 // 2026-11-23: entropy estimator in the log (agent)
 // 2026-11-30: loudness normalisation to -23 LUFS by default, as admcompute.py (SG) (agent)
+// 2026-12-02: at most 2 GB of GPU memory (a 4-GB GPU failed while encoding a 6-min file;
+//             SG): encoder windows of 15 s (30 or 7.5 s in the settings), the context of
+//             files over 5.6 min on the CPU; after a failure the file is retried with less
+//             memory (SG) (agent)
 
 import * as ort from "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort.webgpu.min.mjs";
 import * as adm from "./adm.js";
@@ -27,6 +31,10 @@ const MODEL_BASE = new URL(new URLSearchParams(location.search).get("models") ||
 const AUDIO = /\.(wav|wave|mp3|flac|m4a|aac|mp4|ogg|oga|opus|aif|aiff|aifc|caf|webm)$/i;
 const $ = (id) => document.getElementById(id);
 let runners = null, modelMeta = {}, backend = "", queue = Promise.resolve();
+// Memory plan (see planMemory): encoder window (s) and on which device it runs,
+// the longest context (frames) run on the GPU, and rows per MLP call for entropy
+const plan = { encoderWindow: 15, encoderOn: "gpu", contextGpuMaxFrames: Infinity, maxRows: 16384 };
+const PLAN_KEY = "adm-web-encoder-window-cap";   // localStorage: window cap after a GPU failure on this computer
 let outDir = null;                       // FileSystemDirectoryHandle (Save to folder)
 const done = [];                         // { csvPath, csv } of finished files
 const batch = { total: 0, finished: 0, errors: 0 };
@@ -59,15 +67,51 @@ async function loadModel(name) {
   return new Uint8Array(await resp.arrayBuffer());
 }
 
+// ---- GPU memory ----------------------------------------------------------------
+// The page aims at most GPU_BUDGET of GPU memory (SG, 2026-12-02), so that it runs
+// on GPUs with 4 GB or less: peak memory as estimated in adm.js (encoderPeakBytes:
+// a 30-s window about 3.4 GB, 15 s about 1.9 GB, 7.5 s about 1.1 GB). Windows
+// smaller than the chosen one are imposed after a failure (localStorage).
+const GPU_BUDGET = 2e9;
+let maxBinding = Infinity;   // largest buffer the GPU binds
+function planMemory() {
+  const cap = Number(localStorage.getItem(PLAN_KEY)) || 30, w = Math.min(Number($("encwin").value), cap);
+  Object.assign(plan, { encoderWindow: w, encoderOn: "gpu" });
+  if (backend !== "webgpu") { Object.assign(plan, { contextGpuMaxFrames: Infinity, maxRows: 16384 }); return; }
+  if (4 * 64 * adm.BINS * adm.encWindowFrames(w) > maxBinding) plan.encoderOn = "cpu";
+  plan.contextGpuMaxFrames = Math.floor(Math.min(Math.sqrt((GPU_BUDGET - 0.3e9) / 128), Math.sqrt(maxBinding / 32)));
+  let rows = 16384;
+  while (rows > 1024 && 0.1e9 + 9e4 * rows > GPU_BUDGET) rows /= 2;
+  plan.maxRows = rows;
+}
+
+function planText() {
+  return `encoder windows of ${plan.encoderWindow} s` + (plan.encoderOn === "cpu" ? " on the CPU (slow)" : "") +
+    (backend === "webgpu" && plan.contextGpuMaxFrames < adm.MAX_FRAMES
+      ? `; context of files over ${(plan.contextGpuMaxFrames * adm.FRAME_SEC / 60).toFixed(1)} min on the CPU` : "");
+}
+
 async function init() {
-  const providers = "gpu" in navigator && (await navigator.gpu.requestAdapter()) ? ["webgpu", "wasm"] : ["wasm"];
+  const adapter = "gpu" in navigator ? await navigator.gpu.requestAdapter() : null;
+  const providers = adapter ? ["webgpu", "wasm"] : ["wasm"];
+  backend = providers[0];
+  if (adapter) maxBinding = Math.min(adapter.limits.maxBufferSize, adapter.limits.maxStorageBufferBindingSize);
+  planMemory();
   status(`Loading the model (about 130 MB the first time; then cached)…`);
   await openCache();
   const t0 = performance.now();
-  runners = await adm.makeRunners(ort, loadModel, providers);
-  backend = providers[0];
+  runners = await adm.makeRunners(ort, loadModel, providers, (graph, size) =>
+    graph === "encoder" ? plan.encoderOn : size <= plan.contextGpuMaxFrames ? "gpu" : "cpu");
+  if (backend === "webgpu" && ort.env.webgpu.device) {
+    ort.env.webgpu.device.lost.then((info) => {
+      if (info.reason === "destroyed") return;
+      localStorage.setItem(PLAN_KEY, String(plan.encoderWindow === 30 ? 15 : 7.5));
+      status(`The GPU stopped (${info.message || "device lost"}). Reload the page; it will use less GPU memory.`, "bad");
+    });
+  }
   const name = backend === "webgpu" ? "WebGPU (GPU)" : "WebAssembly (CPU; slower)";
-  status(`Ready: ${name}, model loaded in ${((performance.now() - t0) / 1000).toFixed(1)} s.`, "ok");
+  status(`Ready: ${name}, model loaded in ${((performance.now() - t0) / 1000).toFixed(1)} s; ${planText()}.`, "ok");
+  $("encwin").addEventListener("change", () => { planMemory(); status(`Settings: ${planText()}.`, "ok"); });
   for (const id of ["drop", "pickFiles", "pickFolder"]) $(id).disabled = false;
   $("drop").classList.remove("disabled");
 }
@@ -198,10 +242,9 @@ async function analyseFile({ file, path }, row) {
       log.started = new Date().toISOString();
       log.settings = { lufs: opts.lufs, loudness_standard: opts.lufs === null ? null : "ITU-R BS.1770-4", noise_levels: opts.levels, entropy: opts.entropy, mc_samples: opts.samples, entropy_estimator: "expected log N(z0)", seed: opts.seed,
                        euler_steps: adm.STEPS, ic_runs: adm.RUNS, entropy_runs: 1,
-                       encoder_chunk_sec: +(adm.PA_CHUNK * adm.HOP / adm.SAMPLE_RATE).toFixed(3),
-                       encoder_window_sec: +(adm.ENC_WINDOW * adm.HOP / adm.SAMPLE_RATE).toFixed(3),
-                       encoder_kept_sec: +(adm.ENC_CHUNK * adm.HOP / adm.SAMPLE_RATE).toFixed(3),
-                       encoder_margin_sec: +(adm.ENC_MARGIN * adm.HOP / adm.SAMPLE_RATE).toFixed(3) };
+                       encoder_chunk_sec: +(adm.PA_CHUNK * adm.HOP / adm.SAMPLE_RATE).toFixed(3) };
+      log.gpu_budget_gb = GPU_BUDGET / 1e9;
+      log.gpu_max_binding_gb = maxBinding === Infinity ? null : +(maxBinding / 1e9).toFixed(2);
       log.model_version = modelMeta.version || null;
       log.onnxruntime_web = ORT_VERSION;
       log.backend = backend;
@@ -211,12 +254,39 @@ async function analyseFile({ file, path }, row) {
     const { x, duration, loudness, gainDb } = await decode(file, opts.lufs);
     if (loudness !== null) Object.assign(record, { loudness_lufs: +loudness.toFixed(3), gain_db: +gainDb.toFixed(3) });
     if (duration > adm.MAX_SEC + 60) throw new Error(adm.tooLong(Math.round(duration / adm.FRAME_SEC)));   // clearly too long, even after trimming silence
-    const res = await adm.analyse(runners, x, opts.levels, opts, (what, p) => {
-      row.info.textContent = `${duration.toFixed(1)} s · ${what}…`; row.bar.value = p;
-    });
+    // On a failure in the GPU (out of memory), retry with less memory: a
+    // smaller encoder window, then the encoder on the CPU; the context on the
+    // CPU and smaller entropy batches. The plan is kept for the next files.
+    let res = null, stage = "";
+    for (;;) {
+      try {
+        res = await adm.analyse(runners, x, opts.levels, { ...opts, encoderWindow: plan.encoderWindow, maxRows: plan.maxRows }, (what, p) => {
+          stage = what; row.info.textContent = `${duration.toFixed(1)} s · ${what}…`; row.bar.value = p;
+        });
+        break;
+      } catch (e) {
+        const msg = String(e.message || e);
+        if (backend !== "webgpu" || /too long|too short|silent|noise levels/.test(msg)) throw e;
+        const before = planText();
+        if (stage === "Encoding") {
+          if (plan.encoderOn === "cpu") throw e;
+          if (plan.encoderWindow > 7.5) plan.encoderWindow = plan.encoderWindow === 30 ? 15 : 7.5;
+          else Object.assign(plan, { encoderWindow: 15, encoderOn: "cpu" });
+          localStorage.setItem(PLAN_KEY, String(plan.encoderWindow));
+        } else if (plan.contextGpuMaxFrames > 0 || plan.maxRows > 1024) {
+          plan.contextGpuMaxFrames = 0;
+          plan.maxRows = Math.max(1024, plan.maxRows / 4);
+        } else throw e;
+        (record.retries ||= []).push({ stage, error: msg, before, after: planText() });
+        row.info.textContent = `${duration.toFixed(1)} s · GPU failed (${stage}); retrying with less memory…`;
+      }
+    }
     const sec = (performance.now() - t0) / 1000;
     row.bar.value = 1;
     row.info.textContent = `${duration.toFixed(1)} s · ${res.frames} frames · encoding ${res.timing.encode_sec.toFixed(1)} s · total ${sec.toFixed(1)} s`;
+    Object.assign(record, { encoder_window_sec: plan.encoderWindow, encoder_on: plan.encoderOn,
+                            context_on: backend === "webgpu" && res.frames <= plan.contextGpuMaxFrames ? "gpu" : "cpu",
+                            entropy_rows_per_call: plan.maxRows });
     Object.assign(record, { duration_sec: +duration.toFixed(3), frames: res.frames, nan_head: res.head, nan_tail: res.tail,
                             seconds: +sec.toFixed(1), timing: res.timing, settings: opts });
     done.push({ csvPath, csv: res.csv });
