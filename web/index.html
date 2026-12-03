@@ -19,6 +19,7 @@
   2026-11-21: footer (attribution, licence, privacy) for publication (SG) (agent)
   2026-11-21: plot (plot.js) (SG) (agent)
   2026-12-02: encoder window setting; text on GPU memory (SG) (agent)
+  2026-12-03: encoder window options in ascending order (SG) (agent)
 -->
 <style>
   :root { --bg: #fff; --fg: #1d1d1f; --muted: #6e6e73; --panel: #f5f5f7; --line: #d2d2d7;
@@ -100,7 +101,7 @@
     <label>Samples <input id="samples" type="number" value="32" min="1" title="Monte Carlo samples per frame for entropy (32 as in the paper; more are slower but less noisy)"></label>
     <label>Seed <input id="seed" type="number" value="0" min="0" title="For the random numbers of the estimators"></label>
     <label title="The encoder turns the audio into latent frames in windows; a 15-s window needs about 1.9 GB of GPU memory, 30 s about 3.4 GB (GPUs with more than 4 GB), 7.5 s about 1.1 GB. The values change very slightly with the window">Encoder window <select id="encwin">
-      <option value="15" selected>15 s</option><option value="30">30 s</option><option value="7.5">7.5 s</option></select></label>
+      <option value="7.5">7.5 s</option><option value="15" selected>15 s</option><option value="30">30 s</option></select></label>
   </div>
   <div id="drop" class="disabled">Drop audio files or folders here (WAV, MP3, FLAC, M4A, …)
     <div class="buttons"><button id="pickFiles" disabled>Choose files…</button>
